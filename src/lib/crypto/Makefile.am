@@ -26,6 +26,8 @@ libsofthsm_crypto_la_SOURCES =	AESKey.cpp \
 				ECPrivateKey.cpp \
 				EDPublicKey.cpp \
 				EDPrivateKey.cpp \
+				EDDSAMechanismParam.cpp \
+				EDDSAUtil.cpp \
 				GOSTPublicKey.cpp \
 				GOSTPrivateKey.cpp \
 				HashAlgorithm.cpp \
@@ -40,6 +42,11 @@ libsofthsm_crypto_la_SOURCES =	AESKey.cpp \
                 MLKEMPublicKey.cpp \
                 MLKEMUtil.cpp \
 				RSAMechanismParam.cpp \
+				SLHDSAMechanismParam.cpp \
+				SLHDSAParameters.cpp \
+				SLHDSAPrivateKey.cpp \
+				SLHDSAPublicKey.cpp \
+				SLHDSAUtil.cpp \
 				RSAParameters.cpp \
 				RSAPrivateKey.cpp \
 				RSAPublicKey.cpp \
@@ -57,6 +64,7 @@ EXTRA_DIST =			$(srcdir)/CMakeLists.txt \
 # Compile with support of OpenSSL
 if WITH_OPENSSL
 libsofthsm_crypto_la_SOURCES +=	OSSLAES.cpp \
+				OSSLChaCha20Poly1305.cpp \
 				OSSLComp.cpp \
 				OSSLCryptoFactory.cpp \
 				OSSLDES.cpp \
@@ -97,6 +105,10 @@ libsofthsm_crypto_la_SOURCES +=	OSSLAES.cpp \
 				OSSLMLKEMKeyPair.cpp \
 				OSSLMLKEMPrivateKey.cpp \
 				OSSLMLKEMPublicKey.cpp \
+				OSSLSLHDSA.cpp \
+				OSSLSLHDSAKeyPair.cpp \
+				OSSLSLHDSAPrivateKey.cpp \
+				OSSLSLHDSAPublicKey.cpp \
 				OSSLRNG.cpp \
 				OSSLRSA.cpp \
 				OSSLRSAKeyPair.cpp \
@@ -117,6 +129,7 @@ endif
 # Compile with support of Botan
 if WITH_BOTAN
 libsofthsm_crypto_la_SOURCES +=	BotanAES.cpp \
+				BotanChaCha20Poly1305.cpp \
 				BotanCryptoFactory.cpp \
 				BotanDES.cpp \
 				BotanDH.cpp \

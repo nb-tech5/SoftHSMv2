@@ -35,6 +35,10 @@ AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_SRCDIR([src/Makefile.am])
 AC_CONFIG_MACRO_DIR([m4])
 AM_INIT_AUTOMAKE([foreign subdir-objects])
+# Support silent build rules - requires at least automake-1.11.
+# Disable by either passing --disable-silent-rules to configure
+# or passing V=1 to make
+m4_ifdef([AM_SILENT_RULES], [AM_SILENT_RULES([yes])])
 ACX_PREFIXHACK
 
 # Version info for the library
@@ -104,6 +108,30 @@ else
 	AC_MSG_RESULT(no)
 fi
 AM_CONDITIONAL([BUILD_OBJECTSTORE_BACKEND_DB], [test "x${build_objectstore_backend_db}" = "xyes"])
+
+# The object store backend that the tests run with
+AC_ARG_WITH([test-objectstore-backend],
+	AS_HELP_STRING([--with-test-objectstore-backend=BACKEND],
+		[Object store backend that the tests run with, file or db (default file).]
+	),
+	[test_objectstore_backend="${withval}"],
+	[test_objectstore_backend="file"]
+)
+AC_MSG_CHECKING(for the object store backend of the tests)
+case "${test_objectstore_backend}" in
+	file)
+		;;
+	db)
+		if test "x${build_objectstore_backend_db}" != "xyes"; then
+			AC_MSG_ERROR([--with-test-objectstore-backend=db requires --with-objectstore-backend-db])
+		fi
+		;;
+	*)
+		AC_MSG_ERROR([Unknown object store backend for the tests: ${test_objectstore_backend}])
+		;;
+esac
+AC_MSG_RESULT(${test_objectstore_backend})
+AC_SUBST([TEST_OBJECTSTORE_BACKEND], [${test_objectstore_backend}])
 
 # Require SQLite3 if either building --with-migrate or --with-objectstore-backend-db
 AC_MSG_CHECKING(if SQLite3 required)

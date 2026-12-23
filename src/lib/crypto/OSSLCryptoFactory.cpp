@@ -35,6 +35,7 @@
 #include "OSSLCryptoFactory.h"
 #include "OSSLRNG.h"
 #include "OSSLAES.h"
+#include "OSSLChaCha20Poly1305.h"
 #include "OSSLDES.h"
 #include "OSSLMD5.h"
 #include "OSSLSHA1.h"
@@ -66,6 +67,9 @@
 #endif
 #ifdef WITH_ML_DSA
 #include "OSSLMLDSA.h"
+#endif
+#ifdef WITH_SLH_DSA
+#include "OSSLSLHDSA.h"
 #endif
 #ifdef WITH_ML_KEM
 #include "OSSLMLKEM.h"
@@ -328,6 +332,8 @@ SymmetricAlgorithm* OSSLCryptoFactory::getSymmetricAlgorithm(SymAlgo::Type algor
 	{
 		case SymAlgo::AES:
 			return new OSSLAES();
+		case SymAlgo::ChaCha20Poly1305:
+			return new OSSLChaCha20Poly1305();
 		case SymAlgo::DES:
 		case SymAlgo::DES3:
 			return new OSSLDES();
@@ -341,6 +347,7 @@ SymmetricAlgorithm* OSSLCryptoFactory::getSymmetricAlgorithm(SymAlgo::Type algor
 }
 
 // Create a concrete instance of an asymmetric algorithm
+/** Allocate the OpenSSL implementation for the requested supported asymmetric algorithm. */
 AsymmetricAlgorithm* OSSLCryptoFactory::getAsymmetricAlgorithm(AsymAlgo::Type algorithm)
 {
 	switch (algorithm)
@@ -368,6 +375,10 @@ AsymmetricAlgorithm* OSSLCryptoFactory::getAsymmetricAlgorithm(AsymAlgo::Type al
 #ifdef WITH_ML_DSA
 		case AsymAlgo::MLDSA:
 			return new OSSLMLDSA();
+#endif
+#ifdef WITH_SLH_DSA
+		case AsymAlgo::SLHDSA:
+			return new OSSLSLHDSA();
 #endif
 #ifdef WITH_ML_KEM
 		case AsymAlgo::MLKEM:

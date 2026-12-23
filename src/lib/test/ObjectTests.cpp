@@ -72,6 +72,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ObjectTests.h"
+#include <sstream>
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string>
+#include <vector>
+#endif
 
 // CKA_TOKEN
 const CK_BBOOL ON_TOKEN = CK_TRUE;
@@ -1074,6 +1082,60 @@ void ObjectTests::testCopyObject()
 	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
 }
 
+// Issue #847: a copied RSA private key must keep all its attributes
+void ObjectTests::testCopyPrivateKey()
+{
+	CK_RV rv;
+	CK_SESSION_HANDLE hSession;
+	CK_OBJECT_HANDLE hPuk, hPrk, hCopy;
+
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Login(hSession, CKU_USER, m_userPin1, m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Private key on the token, copied to another token object
+	rv = generateRsaKeyPair(hSession, IN_SESSION, IS_PUBLIC, ON_TOKEN, IS_PRIVATE, hPuk, hPrk);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	CK_BBOOL bTrue = CK_TRUE;
+	CK_ATTRIBUTE copyTemplate[] = {
+		{ CKA_TOKEN, &bTrue, sizeof(bTrue) }
+	};
+	rv = CRYPTOKI_F_PTR( C_CopyObject(hSession, hPrk, copyTemplate, 1, &hCopy) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	const CK_ATTRIBUTE_TYPE types[] = { CKA_MODULUS, CKA_PUBLIC_EXPONENT, CKA_ID, CKA_SUBJECT };
+	for (size_t i = 0; i < sizeof(types)/sizeof(types[0]); i++)
+	{
+		CK_BYTE orig[1024], copy[1024];
+		CK_ATTRIBUTE a1 = { types[i], orig, sizeof(orig) };
+		CK_ATTRIBUTE a2 = { types[i], copy, sizeof(copy) };
+
+		rv = CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hPrk, &a1, 1) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+		CPPUNIT_ASSERT(a1.ulValueLen != 0 && a1.ulValueLen != (CK_ULONG)-1);
+		rv = CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hCopy, &a2, 1) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+		CPPUNIT_ASSERT_EQUAL(a1.ulValueLen, a2.ulValueLen);
+		CPPUNIT_ASSERT(memcmp(orig, copy, a1.ulValueLen) == 0);
+	}
+
+	rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hCopy) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hPrk) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hPuk) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	rv = CRYPTOKI_F_PTR( C_CloseSession(hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+}
+
 void ObjectTests::testDestroyObject()
 {
 //    printf("\ntestDestroyObject\n");
@@ -1187,6 +1249,89 @@ void ObjectTests::testDestroyObject()
 	rv = CRYPTOKI_F_PTR( C_CloseSession(hSessionRW) );
 	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
 }
+
+#if !defined(_WIN32) && !defined(P11_SHARED_LIBRARY)
+void ObjectTests::testDestroyObjectFailure()
+{
+	// Permission bits do not stop root
+	if (geteuid() == 0)
+		return;
+
+	CK_RV rv;
+	CK_SESSION_HANDLE hSession;
+	CK_OBJECT_HANDLE hObject;
+
+	setenv("SOFTHSM2_CONF", "./softhsm2.conf", 1);
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID,
+		CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	rv = createDataObjectMinimal(hSession, ON_TOKEN, IS_PUBLIC, hObject);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Tokens created by earlier tests may still be in the token directory and
+	// there is no way to tell which one holds the object, so make all of them read-only.
+	std::vector<std::pair<std::string, mode_t> > tokenDirs;
+	DIR *dir = opendir("tokens");
+	CPPUNIT_ASSERT(dir != NULL);
+	struct dirent *entry;
+	while ((entry = readdir(dir)) != NULL)
+	{
+		if (entry->d_name[0] == '.')
+			continue;
+
+		std::string candidate = std::string("tokens/") + entry->d_name;
+		struct stat candidateStat;
+		if (stat(candidate.c_str(), &candidateStat) != 0 ||
+		    !S_ISDIR(candidateStat.st_mode))
+			continue;
+
+		tokenDirs.push_back(std::make_pair(candidate, candidateStat.st_mode & 07777));
+	}
+	closedir(dir);
+	CPPUNIT_ASSERT(!tokenDirs.empty());
+
+	bool chmodOk = true;
+	for (size_t i = 0; i < tokenDirs.size(); i++)
+	{
+		chmodOk = (chmod(tokenDirs[i].first.c_str(),
+			tokenDirs[i].second & ~(S_IWUSR | S_IWGRP | S_IWOTH)) == 0) && chmodOk;
+	}
+
+	CK_RV destroyRv = CKR_GENERAL_ERROR;
+	CK_RV getAttributeRv = CKR_GENERAL_ERROR;
+	if (chmodOk)
+	{
+		destroyRv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hObject) );
+		CK_UTF8CHAR label[32];
+		CK_ATTRIBUTE labelAttribute = { CKA_LABEL, label, sizeof(label) };
+		getAttributeRv = CRYPTOKI_F_PTR(
+			C_GetAttributeValue(hSession, hObject, &labelAttribute, 1) );
+	}
+
+	bool restoreOk = true;
+	for (size_t i = 0; i < tokenDirs.size(); i++)
+	{
+		restoreOk = (chmod(tokenDirs[i].first.c_str(), tokenDirs[i].second) == 0) && restoreOk;
+	}
+
+	// The handle must still be valid so that the destroy can be retried
+	CK_RV retryDestroyRv = destroyRv == CKR_OK ? CKR_OK :
+		CRYPTOKI_F_PTR( C_DestroyObject(hSession, hObject) );
+	CK_RV closeSessionRv = CRYPTOKI_F_PTR( C_CloseSession(hSession) );
+
+	CPPUNIT_ASSERT(restoreOk);
+	CPPUNIT_ASSERT(chmodOk);
+	CPPUNIT_ASSERT_EQUAL(CKR_FUNCTION_FAILED, destroyRv);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, getAttributeRv);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, retryDestroyRv);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, closeSessionRv);
+}
+#endif
 
 void ObjectTests::testGetObjectSize()
 {
@@ -1511,8 +1656,410 @@ void ObjectTests::testFindObjects()
 	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
 	CPPUNIT_ASSERT(2 == ulObjectCount);
 	rv = CRYPTOKI_F_PTR( C_FindObjectsFinal(hSessionRW) );
+
+	// Issue #904: a byte string value with a length but no buffer matches
+	// nothing, and must not be read, even when an object has a value of
+	// that length
+	CK_ATTRIBUTE nullValue[] = {
+		{ CKA_LABEL, NULL_PTR, strlen(pLabel) }
+	};
+	rv = CRYPTOKI_F_PTR( C_FindObjectsInit(hSessionRW,&nullValue[0],1) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_FindObjects(hSessionRW,&hObjects[0],16,&ulObjectCount) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	CPPUNIT_ASSERT(0 == ulObjectCount);
+	rv = CRYPTOKI_F_PTR( C_FindObjectsFinal(hSessionRW) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
 }
 
+
+void ObjectTests::testEmptyTemplate()
+{
+	// Issue #938: an empty template may be passed as NULL_PTR with a count
+	// of 0. It must behave like a non-NULL pointer with a count of 0, and a
+	// NULL_PTR template with a non-zero count must still be refused.
+	CK_RV rv;
+	CK_SESSION_HANDLE hSession;
+
+	// Just make sure that we finalize any previous tests
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+
+	// Initialize the library and start the test.
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Open read-write session
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Login USER into the session so we can create private objects
+	rv = CRYPTOKI_F_PTR( C_Login(hSession,CKU_USER,m_userPin1,m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// A non-NULL pointer that must never be dereferenced with a count of 0
+	CK_ATTRIBUTE dummy = { CKA_LABEL, NULL_PTR, 0 };
+	CK_ATTRIBUTE_PTR templates[] = { NULL_PTR, &dummy };
+
+	CK_OBJECT_HANDLE hObject = CK_INVALID_HANDLE;
+	rv = createDataObjectNormal(hSession, IN_SESSION, IS_PUBLIC, hObject);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// AES key that may wrap, unwrap and derive
+	CK_OBJECT_CLASS secretClass = CKO_SECRET_KEY;
+	CK_KEY_TYPE aesType = CKK_AES;
+	CK_BBOOL bTrue = CK_TRUE;
+	CK_BBOOL bFalse = CK_FALSE;
+	CK_BYTE aesValue[16];
+	memset(aesValue, 0x42, sizeof(aesValue));
+	CK_ATTRIBUTE aesAttribs[] = {
+		{ CKA_CLASS, &secretClass, sizeof(secretClass) },
+		{ CKA_KEY_TYPE, &aesType, sizeof(aesType) },
+		{ CKA_TOKEN, &bFalse, sizeof(bFalse) },
+		{ CKA_PRIVATE, &bTrue, sizeof(bTrue) },
+		{ CKA_UNWRAP, &bTrue, sizeof(bTrue) },
+		{ CKA_DERIVE, &bTrue, sizeof(bTrue) },
+		{ CKA_VALUE, aesValue, sizeof(aesValue) }
+	};
+	CK_OBJECT_HANDLE hAes = CK_INVALID_HANDLE;
+	rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, aesAttribs, sizeof(aesAttribs)/sizeof(CK_ATTRIBUTE), &hAes) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	CK_BYTE derivationData[] = { 0x01, 0x02, 0x03, 0x04 };
+	CK_KEY_DERIVATION_STRING_DATA deriveParams = { derivationData, sizeof(derivationData) };
+	CK_MECHANISM deriveMech = { CKM_CONCATENATE_BASE_AND_DATA, &deriveParams, sizeof(deriveParams) };
+	// CKM_AES_CBC_PAD is always available, unlike CKM_AES_KEY_WRAP, which
+	// depends on HAVE_AES_KEY_WRAP; the template is checked before unwrapping
+	CK_BYTE unwrapIv[16];
+	memset(unwrapIv, 0x00, sizeof(unwrapIv));
+	CK_MECHANISM unwrapMech = { CKM_AES_CBC_PAD, unwrapIv, sizeof(unwrapIv) };
+	CK_BYTE wrapped[32];
+	memset(wrapped, 0x5A, sizeof(wrapped));
+
+	// Expected result for an empty template, whichever form it takes
+	const CK_RV expectCopy = CKR_OK;
+	const CK_RV expectCreate = CKR_TEMPLATE_INCOMPLETE;
+	const CK_RV expectGet = CKR_OK;
+	const CK_RV expectSet = CKR_OK;
+	const CK_RV expectDerive = CKR_OK;	// implicit generic secret
+	const CK_RV expectUnwrap = CKR_TEMPLATE_INCOMPLETE;
+
+	for (size_t t = 0; t < sizeof(templates)/sizeof(templates[0]); t++)
+	{
+		CK_ATTRIBUTE_PTR pTemplate = templates[t];
+		CK_OBJECT_HANDLE hNew = CK_INVALID_HANDLE;
+
+		rv = CRYPTOKI_F_PTR( C_CopyObject(hSession, hObject, pTemplate, 0, &hNew) );
+		CPPUNIT_ASSERT_EQUAL(expectCopy, rv);
+		CPPUNIT_ASSERT(hNew != CK_INVALID_HANDLE);
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, CRYPTOKI_F_PTR( C_DestroyObject(hSession, hNew) ));
+
+		hNew = CK_INVALID_HANDLE;
+		rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, pTemplate, 0, &hNew) );
+		CPPUNIT_ASSERT_EQUAL(expectCreate, rv);
+
+		rv = CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hObject, pTemplate, 0) );
+		CPPUNIT_ASSERT_EQUAL(expectGet, rv);
+
+		rv = CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hObject, pTemplate, 0) );
+		CPPUNIT_ASSERT_EQUAL(expectSet, rv);
+
+		hNew = CK_INVALID_HANDLE;
+		rv = CRYPTOKI_F_PTR( C_DeriveKey(hSession, &deriveMech, hAes, pTemplate, 0, &hNew) );
+		CPPUNIT_ASSERT_EQUAL(expectDerive, rv);
+		CPPUNIT_ASSERT(hNew != CK_INVALID_HANDLE);
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, CRYPTOKI_F_PTR( C_DestroyObject(hSession, hNew) ));
+
+		hNew = CK_INVALID_HANDLE;
+		rv = CRYPTOKI_F_PTR( C_UnwrapKey(hSession, &unwrapMech, hAes, wrapped, sizeof(wrapped), pTemplate, 0, &hNew) );
+		CPPUNIT_ASSERT_EQUAL(expectUnwrap, rv);
+	}
+
+	// A NULL_PTR template with a non-zero count is still refused
+	CK_OBJECT_HANDLE hNew = CK_INVALID_HANDLE;
+	CPPUNIT_ASSERT_EQUAL(CKR_ARGUMENTS_BAD, CRYPTOKI_F_PTR( C_CopyObject(hSession, hObject, NULL_PTR, 1, &hNew) ));
+	CPPUNIT_ASSERT_EQUAL(CKR_ARGUMENTS_BAD, CRYPTOKI_F_PTR( C_CreateObject(hSession, NULL_PTR, 1, &hNew) ));
+	CPPUNIT_ASSERT_EQUAL(CKR_ARGUMENTS_BAD, CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hObject, NULL_PTR, 1) ));
+	CPPUNIT_ASSERT_EQUAL(CKR_ARGUMENTS_BAD, CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hObject, NULL_PTR, 1) ));
+	CPPUNIT_ASSERT_EQUAL(CKR_ARGUMENTS_BAD, CRYPTOKI_F_PTR( C_DeriveKey(hSession, &deriveMech, hAes, NULL_PTR, 1, &hNew) ));
+	CPPUNIT_ASSERT_EQUAL(CKR_ARGUMENTS_BAD, CRYPTOKI_F_PTR( C_UnwrapKey(hSession, &unwrapMech, hAes, wrapped, sizeof(wrapped), NULL_PTR, 1, &hNew) ));
+
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, CRYPTOKI_F_PTR( C_DestroyObject(hSession, hAes) ));
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, CRYPTOKI_F_PTR( C_DestroyObject(hSession, hObject) ));
+}
+
+// True when a search with the given template returns hObject
+bool ObjectTests::findReturns(CK_SESSION_HANDLE hSession, CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount, CK_OBJECT_HANDLE hObject)
+{
+	CK_OBJECT_HANDLE hObjects[16];
+	CK_ULONG ulObjectCount = 0;
+	bool found = false;
+
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, CRYPTOKI_F_PTR( C_FindObjectsInit(hSession, pTemplate, ulCount) ));
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, CRYPTOKI_F_PTR( C_FindObjects(hSession, &hObjects[0], 16, &ulObjectCount) ));
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, CRYPTOKI_F_PTR( C_FindObjectsFinal(hSession) ));
+	for (CK_ULONG i = 0; i < ulObjectCount; i++)
+		if (hObjects[i] == hObject) found = true;
+	return found;
+}
+
+void ObjectTests::testFindSensitiveAttributes()
+{
+	// Issue #936: an attribute that C_GetAttributeValue refuses because the
+	// key is sensitive or not extractable must not be usable as a search
+	// criterion, otherwise C_FindObjects confirms a guessed value.
+	CK_RV rv;
+	CK_SESSION_HANDLE hSession;
+
+	// Just make sure that we finalize any previous tests
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+
+	// Initialize the library and start the test.
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Open read-write session
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Login USER into the session so we can create private objects
+	rv = CRYPTOKI_F_PTR( C_Login(hSession,CKU_USER,m_userPin1,m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	CK_OBJECT_CLASS secretClass = CKO_SECRET_KEY;
+	CK_KEY_TYPE aesType = CKK_AES;
+	CK_BBOOL bTrue = CK_TRUE;
+	CK_BBOOL bFalse = CK_FALSE;
+
+	CK_BYTE secret[32], wrong[32];
+	for (int i = 0; i < 32; i++) secret[i] = wrong[i] = (CK_BYTE)(0xA0 + i);
+	wrong[31] ^= 0x01;
+
+	// A secret key with the given CKA_SENSITIVE / CKA_EXTRACTABLE flags
+	struct { CK_BBOOL sensitive; CK_BBOOL extractable; bool hidden; } secretCases[] = {
+		{ CK_TRUE,  CK_TRUE,  true  },	// sensitive
+		{ CK_FALSE, CK_FALSE, true  },	// not extractable
+		{ CK_TRUE,  CK_FALSE, true  },	// both
+		{ CK_FALSE, CK_TRUE,  false }	// readable: still searchable
+	};
+	for (size_t c = 0; c < sizeof(secretCases)/sizeof(secretCases[0]); c++)
+	{
+		const char *label = "find-sensitive-secret";
+		CK_ATTRIBUTE keyAttribs[] = {
+			{ CKA_CLASS, &secretClass, sizeof(secretClass) },
+			{ CKA_KEY_TYPE, &aesType, sizeof(aesType) },
+			{ CKA_TOKEN, &bFalse, sizeof(bFalse) },
+			{ CKA_PRIVATE, &bTrue, sizeof(bTrue) },
+			{ CKA_LABEL, (CK_UTF8CHAR_PTR)label, (CK_ULONG)strlen(label) },
+			{ CKA_SENSITIVE, &secretCases[c].sensitive, sizeof(CK_BBOOL) },
+			{ CKA_EXTRACTABLE, &secretCases[c].extractable, sizeof(CK_BBOOL) },
+			{ CKA_ENCRYPT, &bTrue, sizeof(bTrue) },
+			{ CKA_VALUE, secret, sizeof(secret) }
+		};
+		CK_OBJECT_HANDLE hKey = CK_INVALID_HANDLE;
+		rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, keyAttribs, sizeof(keyAttribs)/sizeof(CK_ATTRIBUTE), &hKey) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+		CK_ATTRIBUTE byLabel[] = { { CKA_LABEL, (CK_UTF8CHAR_PTR)label, (CK_ULONG)strlen(label) } };
+		CK_ATTRIBUTE byRight[] = { byLabel[0], { CKA_VALUE, secret, sizeof(secret) } };
+		CK_ATTRIBUTE byWrong[] = { byLabel[0], { CKA_VALUE, wrong, sizeof(wrong) } };
+		CK_ATTRIBUTE byValueOnly[] = { { CKA_VALUE, secret, sizeof(secret) } };
+
+		// The key itself is visible to the search
+		CPPUNIT_ASSERT(findReturns(hSession, byLabel, 1, hKey));
+		// A wrong value never matches
+		CPPUNIT_ASSERT(!findReturns(hSession, byWrong, 2, hKey));
+		// The right value matches only when the value is readable
+		CPPUNIT_ASSERT_EQUAL(!secretCases[c].hidden, findReturns(hSession, byRight, 2, hKey));
+		CPPUNIT_ASSERT_EQUAL(!secretCases[c].hidden, findReturns(hSession, byValueOnly, 1, hKey));
+
+		rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hKey) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	}
+
+	// A key that becomes sensitive after creation stops matching on its value
+	{
+		const char *label = "find-sensitive-locked";
+		CK_ATTRIBUTE keyAttribs[] = {
+			{ CKA_CLASS, &secretClass, sizeof(secretClass) },
+			{ CKA_KEY_TYPE, &aesType, sizeof(aesType) },
+			{ CKA_TOKEN, &bFalse, sizeof(bFalse) },
+			{ CKA_PRIVATE, &bTrue, sizeof(bTrue) },
+			{ CKA_LABEL, (CK_UTF8CHAR_PTR)label, (CK_ULONG)strlen(label) },
+			{ CKA_SENSITIVE, &bFalse, sizeof(bFalse) },
+			{ CKA_EXTRACTABLE, &bTrue, sizeof(bTrue) },
+			{ CKA_ENCRYPT, &bTrue, sizeof(bTrue) },
+			{ CKA_VALUE, secret, sizeof(secret) }
+		};
+		CK_OBJECT_HANDLE hKey = CK_INVALID_HANDLE;
+		rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, keyAttribs, sizeof(keyAttribs)/sizeof(CK_ATTRIBUTE), &hKey) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+		CK_ATTRIBUTE byRight[] = {
+			{ CKA_LABEL, (CK_UTF8CHAR_PTR)label, (CK_ULONG)strlen(label) },
+			{ CKA_VALUE, secret, sizeof(secret) }
+		};
+		CPPUNIT_ASSERT(findReturns(hSession, byRight, 2, hKey));
+
+		CK_ATTRIBUTE lock[] = { { CKA_SENSITIVE, &bTrue, sizeof(bTrue) } };
+		rv = CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hKey, lock, 1) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+		CPPUNIT_ASSERT(!findReturns(hSession, byRight, 2, hKey));
+
+		rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hKey) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	}
+
+	// RSA private key: the private parts stop matching once the key is
+	// sensitive, the public modulus stays searchable
+	{
+		CK_MECHANISM mechanism = { CKM_RSA_PKCS_KEY_PAIR_GEN, NULL_PTR, 0 };
+		CK_ULONG bits = 1024;
+		CK_BYTE pubExp[] = { 0x01, 0x00, 0x01 };
+		CK_BYTE id[] = { 0x93, 0x6 };
+		CK_ATTRIBUTE pukAttribs[] = {
+			{ CKA_TOKEN, &bFalse, sizeof(bFalse) },
+			{ CKA_VERIFY, &bTrue, sizeof(bTrue) },
+			{ CKA_MODULUS_BITS, &bits, sizeof(bits) },
+			{ CKA_PUBLIC_EXPONENT, &pubExp[0], sizeof(pubExp) }
+		};
+		CK_ATTRIBUTE prkAttribs[] = {
+			{ CKA_TOKEN, &bFalse, sizeof(bFalse) },
+			{ CKA_PRIVATE, &bTrue, sizeof(bTrue) },
+			{ CKA_ID, &id[0], sizeof(id) },
+			{ CKA_SENSITIVE, &bFalse, sizeof(bFalse) },
+			{ CKA_EXTRACTABLE, &bTrue, sizeof(bTrue) },
+			{ CKA_SIGN, &bTrue, sizeof(bTrue) }
+		};
+		CK_OBJECT_HANDLE hPuk = CK_INVALID_HANDLE, hPrk = CK_INVALID_HANDLE;
+		rv = CRYPTOKI_F_PTR( C_GenerateKeyPair(hSession, &mechanism,
+						       pukAttribs, sizeof(pukAttribs)/sizeof(CK_ATTRIBUTE),
+						       prkAttribs, sizeof(prkAttribs)/sizeof(CK_ATTRIBUTE),
+						       &hPuk, &hPrk) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+		// Read the values while the key is still readable
+		CK_BYTE modulus[128], prime1[64], privExp[128];
+		CK_ATTRIBUTE values[] = {
+			{ CKA_MODULUS, modulus, sizeof(modulus) },
+			{ CKA_PRIME_1, prime1, sizeof(prime1) },
+			{ CKA_PRIVATE_EXPONENT, privExp, sizeof(privExp) }
+		};
+		rv = CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hPrk, values, 3) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+		for (int i = 0; i < 3; i++)
+		{
+			CK_ATTRIBUTE byValue[] = { { CKA_ID, &id[0], sizeof(id) }, values[i] };
+			CPPUNIT_ASSERT(findReturns(hSession, byValue, 2, hPrk));
+		}
+
+		CK_ATTRIBUTE lock[] = { { CKA_SENSITIVE, &bTrue, sizeof(bTrue) } };
+		rv = CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hPrk, lock, 1) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+		for (int i = 0; i < 3; i++)
+		{
+			CK_ATTRIBUTE byValue[] = { { CKA_ID, &id[0], sizeof(id) }, values[i] };
+			// Only the public modulus (index 0) still matches
+			CPPUNIT_ASSERT_EQUAL(i == 0, findReturns(hSession, byValue, 2, hPrk));
+		}
+
+		rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hPrk) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+		rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hPuk) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	}
+
+#if defined(WITH_ML_DSA) || defined(WITH_ML_KEM)
+	// ML-DSA and ML-KEM private keys: CKA_SEED and CKA_VALUE stop matching
+	// once the key is sensitive
+	struct {
+		CK_MECHANISM_TYPE mechanism;
+		CK_ULONG parameterSet;
+		CK_ATTRIBUTE_TYPE pukUsage;
+		CK_ATTRIBUTE_TYPE prkUsage;
+		CK_ULONG seedLength;
+	} pqcCases[] = {
+#ifdef WITH_ML_DSA
+		{ CKM_ML_DSA_KEY_PAIR_GEN, CKP_ML_DSA_44, CKA_VERIFY, CKA_SIGN, 32 },
+#endif
+#ifdef WITH_ML_KEM
+		{ CKM_ML_KEM_KEY_PAIR_GEN, CKP_ML_KEM_512, CKA_ENCAPSULATE, CKA_DECAPSULATE, 64 },
+#endif
+	};
+	for (size_t c = 0; c < sizeof(pqcCases)/sizeof(pqcCases[0]); c++)
+	{
+		CK_MECHANISM mechanism = { pqcCases[c].mechanism, NULL_PTR, 0 };
+		CK_BYTE id[] = { 0x93, 0x6, (CK_BYTE)c };
+		CK_ATTRIBUTE pukAttribs[] = {
+			{ CKA_TOKEN, &bFalse, sizeof(bFalse) },
+			{ CKA_PARAMETER_SET, &pqcCases[c].parameterSet, sizeof(CK_ULONG) },
+			{ pqcCases[c].pukUsage, &bTrue, sizeof(bTrue) }
+		};
+		CK_ATTRIBUTE prkAttribs[] = {
+			{ CKA_TOKEN, &bFalse, sizeof(bFalse) },
+			{ CKA_PRIVATE, &bTrue, sizeof(bTrue) },
+			{ CKA_ID, &id[0], sizeof(id) },
+			{ CKA_SENSITIVE, &bFalse, sizeof(bFalse) },
+			{ CKA_EXTRACTABLE, &bTrue, sizeof(bTrue) },
+			{ pqcCases[c].prkUsage, &bTrue, sizeof(bTrue) }
+		};
+		CK_OBJECT_HANDLE hPuk = CK_INVALID_HANDLE, hPrk = CK_INVALID_HANDLE;
+		rv = CRYPTOKI_F_PTR( C_GenerateKeyPair(hSession, &mechanism,
+						       pukAttribs, sizeof(pukAttribs)/sizeof(CK_ATTRIBUTE),
+						       prkAttribs, sizeof(prkAttribs)/sizeof(CK_ATTRIBUTE),
+						       &hPuk, &hPrk) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+		// Read the seed and the private value while the key is still readable
+		CK_ATTRIBUTE_TYPE types[] = { CKA_SEED, CKA_VALUE };
+		std::vector<CK_BYTE> right[2], wrong[2];
+		for (int i = 0; i < 2; i++)
+		{
+			CK_ATTRIBUTE query = { types[i], NULL_PTR, 0 };
+			rv = CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hPrk, &query, 1) );
+			CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+			CPPUNIT_ASSERT(query.ulValueLen != 0);
+			right[i].resize(query.ulValueLen);
+			query.pValue = &right[i][0];
+			rv = CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hPrk, &query, 1) );
+			CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+			wrong[i] = right[i];
+			wrong[i].back() ^= 0x01;
+		}
+		CPPUNIT_ASSERT_EQUAL(pqcCases[c].seedLength, (CK_ULONG)right[0].size());
+
+		for (int i = 0; i < 2; i++)
+		{
+			CK_ATTRIBUTE byRight[] = { { CKA_ID, &id[0], sizeof(id) }, { types[i], &right[i][0], (CK_ULONG)right[i].size() } };
+			CK_ATTRIBUTE byWrong[] = { { CKA_ID, &id[0], sizeof(id) }, { types[i], &wrong[i][0], (CK_ULONG)wrong[i].size() } };
+			CPPUNIT_ASSERT(findReturns(hSession, byRight, 2, hPrk));
+			CPPUNIT_ASSERT(!findReturns(hSession, byWrong, 2, hPrk));
+		}
+
+		CK_ATTRIBUTE lock[] = { { CKA_SENSITIVE, &bTrue, sizeof(bTrue) } };
+		rv = CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hPrk, lock, 1) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+		for (int i = 0; i < 2; i++)
+		{
+			CK_ATTRIBUTE byRight[] = { { CKA_ID, &id[0], sizeof(id) }, { types[i], &right[i][0], (CK_ULONG)right[i].size() } };
+			CK_ATTRIBUTE byWrong[] = { { CKA_ID, &id[0], sizeof(id) }, { types[i], &wrong[i][0], (CK_ULONG)wrong[i].size() } };
+			CPPUNIT_ASSERT(!findReturns(hSession, byRight, 2, hPrk));
+			CPPUNIT_ASSERT(!findReturns(hSession, byWrong, 2, hPrk));
+		}
+
+		// The key itself is still found by its public attributes
+		CK_ATTRIBUTE byId[] = { { CKA_ID, &id[0], sizeof(id) } };
+		CPPUNIT_ASSERT(findReturns(hSession, byId, 1, hPrk));
+
+		rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hPrk) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+		rv = CRYPTOKI_F_PTR( C_DestroyObject(hSession, hPuk) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	}
+#endif
+}
 
 void ObjectTests::testGenerateKeys()
 {
@@ -1822,6 +2369,198 @@ void ObjectTests::testDefaultRSAPrivAttributes()
 	checkToTrueAttributes(hSession, hObject);
 }
 
+void ObjectTests::testPrivateKeyDates()
+{
+	CK_RV rv;
+	CK_SESSION_HANDLE hSession;
+	CK_OBJECT_HANDLE hObject = CK_INVALID_HANDLE;
+
+	// Private RSA key object with a subject and both dates
+	CK_OBJECT_CLASS objClass = CKO_PRIVATE_KEY;
+	CK_KEY_TYPE objType = CKK_RSA;
+	CK_BBOOL bTrue = CK_TRUE;
+	CK_BBOOL bFalse = CK_FALSE;
+	CK_BYTE pN[] = { 0xC6, 0x47, 0xDD, 0x74, 0x3B, 0xCB, 0xDC, 0x6F, 0xCE, 0xA7,
+			 0xF0, 0x5F, 0x29, 0x4B, 0x27, 0x00, 0xCC, 0x92, 0xE9, 0x20,
+			 0x8A, 0x2C, 0x87, 0x36, 0x47, 0x24, 0xB0, 0xD5, 0x7D, 0xB0,
+			 0x92, 0x01, 0xA0, 0xA3, 0x55, 0x2E, 0x3F, 0xFE, 0xA7, 0x4C,
+			 0x4B, 0x3F, 0x9D, 0x4E, 0xCB, 0x78, 0x12, 0xA9, 0x42, 0xAD,
+			 0x51, 0x1F, 0x3B, 0xBD, 0x3D, 0x6A, 0xE5, 0x38, 0xB7, 0x45,
+			 0x65, 0x50, 0x30, 0x35 };
+	CK_BYTE pD[] = { 0x6D, 0x94, 0x6B, 0xEB, 0xFF, 0xDC, 0x03, 0x80, 0x7B, 0x0A,
+			 0x4F, 0x0A, 0x98, 0x6C, 0xA3, 0x2A, 0x8A, 0xE4, 0xAA, 0x18,
+			 0x44, 0xA4, 0xA5, 0x39, 0x37, 0x0A, 0x2C, 0xFC, 0x5F, 0xD1,
+			 0x44, 0x6E, 0xCE, 0x25, 0x9B, 0xE5, 0xD1, 0x51, 0xAF, 0xA8,
+			 0x30, 0xD1, 0x4D, 0x3C, 0x60, 0x33, 0xB5, 0xED, 0x4C, 0x39,
+			 0xDA, 0x68, 0x78, 0xF9, 0x6B, 0x4F, 0x47, 0x55, 0xB2, 0x02,
+			 0x00, 0x7E, 0x9C, 0x05 };
+	CK_DATE startDate = {{'2', '0', '0', '0'}, {'0', '1'}, {'0', '2'}};
+	CK_DATE endDate = {{'2', '0', '1', '0'}, {'0', '1'}, {'0', '2'}};
+	CK_BYTE pSubject[] = "RSA private key subject";
+	// Make the key non-sensitive and extractable so that we can test it.
+	CK_ATTRIBUTE objTemplate[] = {
+		{ CKA_CLASS, &objClass, sizeof(objClass) },
+		{ CKA_KEY_TYPE, &objType, sizeof(objType) },
+		{ CKA_PRIVATE, &bTrue, sizeof(bTrue) },
+		{ CKA_SUBJECT, pSubject, sizeof(pSubject)-1 },
+		{ CKA_SENSITIVE, &bFalse, sizeof(bFalse) },
+		{ CKA_EXTRACTABLE, &bTrue, sizeof(bTrue) },
+		{ CKA_MODULUS, pN, sizeof(pN) },
+		{ CKA_PRIVATE_EXPONENT, pD, sizeof(pD) },
+		{ CKA_START_DATE, &startDate, sizeof(startDate) },
+		{ CKA_END_DATE, &endDate, sizeof(endDate) }
+	};
+
+	// Just make sure that we finalize any previous tests
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+
+	// Initialize the library and start the test.
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Open read-write session
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Login USER into the sessions so we can create a private objects
+	rv = CRYPTOKI_F_PTR( C_Login(hSession, CKU_USER, m_userPin1, m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Create the RSA private key object
+	rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, objTemplate, sizeof(objTemplate)/sizeof(CK_ATTRIBUTE), &hObject) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Check attributes in RSA private key object
+	checkCommonObjectAttributes(hSession, hObject, objClass);
+	checkCommonStorageObjectAttributes(hSession, hObject, CK_FALSE, CK_TRUE, CK_TRUE, NULL_PTR, 0, CK_TRUE, CK_TRUE);
+	checkCommonKeyAttributes(hSession, hObject, objType, NULL_PTR, 0, startDate, sizeof(startDate), endDate, sizeof(endDate), CK_FALSE, CK_FALSE, CK_UNAVAILABLE_INFORMATION, NULL_PTR, 0);
+	checkCommonPrivateKeyAttributes(hSession, hObject, pSubject, sizeof(pSubject)-1, CK_FALSE, CK_TRUE, CK_TRUE, CK_TRUE, CK_TRUE, CK_TRUE, CK_FALSE, CK_FALSE, CK_FALSE, NULL_PTR, 0, CK_FALSE);
+	checkCommonRSAPrivateKeyAttributes(hSession, hObject, pN, sizeof(pN), NULL_PTR, 0, pD, sizeof(pD), NULL_PTR, 0, NULL_PTR, 0, NULL_PTR, 0, NULL_PTR, 0, NULL_PTR, 0);
+	checkToTrueAttributes(hSession, hObject);
+
+	// The private key must be findable by its subject and dates
+	CK_ATTRIBUTE findTemplate[] = {
+		{ CKA_CLASS, &objClass, sizeof(objClass) },
+		{ CKA_SUBJECT, pSubject, sizeof(pSubject)-1 },
+		{ CKA_START_DATE, &startDate, sizeof(startDate) },
+		{ CKA_END_DATE, &endDate, sizeof(endDate) }
+	};
+	CK_OBJECT_HANDLE hFound[2];
+	CK_ULONG ulFoundCount = 0;
+	rv = CRYPTOKI_F_PTR( C_FindObjectsInit(hSession, findTemplate, sizeof(findTemplate)/sizeof(CK_ATTRIBUTE)) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_FindObjects(hSession, hFound, 2, &ulFoundCount) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	CPPUNIT_ASSERT_EQUAL((CK_ULONG)1, ulFoundCount);
+	CPPUNIT_ASSERT_EQUAL(hObject, hFound[0]);
+	rv = CRYPTOKI_F_PTR( C_FindObjectsFinal(hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+}
+
+void ObjectTests::testSetPrivateKeyDates()
+{
+	CK_RV rv;
+	CK_SESSION_HANDLE hSession;
+	CK_OBJECT_HANDLE hKey = CK_INVALID_HANDLE;
+	CK_OBJECT_HANDLE hPublicKey = CK_INVALID_HANDLE;
+	CK_OBJECT_HANDLE hCopy = CK_INVALID_HANDLE;
+
+	CK_OBJECT_CLASS objClass = CKO_SECRET_KEY;
+	CK_KEY_TYPE objType = CKK_GENERIC_SECRET;
+	CK_BBOOL bTrue = CK_TRUE;
+	CK_BBOOL bPrivate = CK_TRUE;
+	CK_BYTE pValue[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+			     0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F };
+	CK_DATE startDate = {{'2', '0', '2', '6'}, {'0', '1'}, {'0', '2'}};
+	CK_DATE endDate = {{'2', '0', '3', '6'}, {'0', '1'}, {'0', '2'}};
+	CK_DATE emptyDate;
+	memset(&emptyDate, 0, sizeof(emptyDate));
+	CK_ATTRIBUTE objTemplate[] = {
+		{ CKA_CLASS, &objClass, sizeof(objClass) },
+		{ CKA_KEY_TYPE, &objType, sizeof(objType) },
+		{ CKA_TOKEN, &bTrue, sizeof(bTrue) },
+		{ CKA_PRIVATE, &bPrivate, sizeof(bPrivate) },
+		{ CKA_VALUE, pValue, sizeof(pValue) },
+		{ CKA_START_DATE, &startDate, sizeof(startDate) },
+		{ CKA_END_DATE, &endDate, sizeof(endDate) }
+	};
+	CK_ATTRIBUTE dates[] = {
+		{ CKA_START_DATE, &startDate, sizeof(startDate) },
+		{ CKA_END_DATE, &endDate, sizeof(endDate) }
+	};
+	CK_ATTRIBUTE noStartDate[] = {
+		{ CKA_START_DATE, NULL_PTR, 0 }
+	};
+	CK_ATTRIBUTE findTemplate[] = {
+		{ CKA_CLASS, &objClass, sizeof(objClass) },
+		{ CKA_START_DATE, &startDate, sizeof(startDate) },
+		{ CKA_END_DATE, &endDate, sizeof(endDate) }
+	};
+	CK_ATTRIBUTE makePrivate[] = {
+		{ CKA_PRIVATE, &bTrue, sizeof(bTrue) }
+	};
+	CK_OBJECT_HANDLE hFound[2];
+	CK_ULONG ulFoundCount = 0;
+
+	// Just make sure that we finalize any previous tests
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Login(hSession, CKU_USER, m_userPin1, m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// A private key gets its dates after it was created
+	rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, objTemplate, 5, &hKey) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	checkCommonKeyAttributes(hSession, hKey, objType, NULL_PTR, 0, emptyDate, 0, emptyDate, 0, CK_FALSE, CK_FALSE, CK_UNAVAILABLE_INFORMATION, NULL_PTR, 0);
+	rv = CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hKey, dates, 2) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	checkCommonKeyAttributes(hSession, hKey, objType, NULL_PTR, 0, startDate, sizeof(startDate), endDate, sizeof(endDate), CK_FALSE, CK_FALSE, CK_UNAVAILABLE_INFORMATION, NULL_PTR, 0);
+
+	// It is found by them
+	rv = CRYPTOKI_F_PTR( C_FindObjectsInit(hSession, findTemplate, 3) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_FindObjects(hSession, hFound, 2, &ulFoundCount) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	CPPUNIT_ASSERT_EQUAL((CK_ULONG)1, ulFoundCount);
+	CPPUNIT_ASSERT_EQUAL(hKey, hFound[0]);
+	rv = CRYPTOKI_F_PTR( C_FindObjectsFinal(hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// A date can be removed again
+	rv = CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hKey, noStartDate, 1) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	checkCommonKeyAttributes(hSession, hKey, objType, NULL_PTR, 0, emptyDate, 0, endDate, sizeof(endDate), CK_FALSE, CK_FALSE, CK_UNAVAILABLE_INFORMATION, NULL_PTR, 0);
+
+	// The dates are still there after the token is loaded again
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Login(hSession, CKU_USER, m_userPin1, m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_FindObjectsInit(hSession, &findTemplate[2], 1) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_FindObjects(hSession, hFound, 2, &ulFoundCount) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	CPPUNIT_ASSERT_EQUAL((CK_ULONG)1, ulFoundCount);
+	rv = CRYPTOKI_F_PTR( C_FindObjectsFinal(hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	checkCommonKeyAttributes(hSession, hFound[0], objType, NULL_PTR, 0, emptyDate, 0, endDate, sizeof(endDate), CK_FALSE, CK_FALSE, CK_UNAVAILABLE_INFORMATION, NULL_PTR, 0);
+
+	// A private copy of a public key keeps the dates
+	bPrivate = CK_FALSE;
+	rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, objTemplate, 7, &hPublicKey) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_CopyObject(hSession, hPublicKey, makePrivate, 1, &hCopy) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	checkCommonKeyAttributes(hSession, hCopy, objType, NULL_PTR, 0, startDate, sizeof(startDate), endDate, sizeof(endDate), CK_FALSE, CK_FALSE, CK_UNAVAILABLE_INFORMATION, NULL_PTR, 0);
+}
+
 void ObjectTests::testAlwaysNeverAttribute()
 {
 	CK_RV rv;
@@ -2122,6 +2861,16 @@ void ObjectTests::testReAuthentication()
 	CPPUNIT_ASSERT_EQUAL(CKR_USER_NOT_LOGGED_IN, rv);
 	rv = CRYPTOKI_F_PTR( C_Decrypt(hSession,cipherText,ulCipherTextLen,recoveredText,&ulRecoveredTextLen) );
 	CPPUNIT_ASSERT_EQUAL(CKR_OPERATION_NOT_INITIALIZED, rv);
+
+	// A logout ends the operation, so there is nothing to authenticate for
+	rv = CRYPTOKI_F_PTR( C_SignInit(hSession, &signMech, hPrk) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Logout(hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Login(hSession,CKU_USER,m_userPin1,m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Login(hSession,CKU_CONTEXT_SPECIFIC,m_userPin1,m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OPERATION_NOT_INITIALIZED, rv);
 }
 
 void ObjectTests::testAllowedMechanisms()
@@ -2310,6 +3059,92 @@ void ObjectTests::testTemplateAttribute()
 	free(wrapAttribs[2].pValue);
 }
 
+/** Attributes nested in CKA_WRAP_TEMPLATE / CKA_UNWRAP_TEMPLATE with a NULL_PTR value and a non-zero length must be rejected. */
+void ObjectTests::testNestedTemplateNullValue()
+{
+	CK_RV rv;
+	CK_SESSION_HANDLE hSession;
+	CK_OBJECT_HANDLE hObject = CK_INVALID_HANDLE;
+
+	CK_BYTE pE[] = { 0x01, 0x00, 0x01 };
+	CK_BYTE pN[] = { 0xC6, 0x47, 0xDD, 0x74, 0x3B, 0xCB, 0xDC, 0x6F, 0xCE, 0xA7,
+			 0xF0, 0x5F, 0x29, 0x4B, 0x27, 0x00, 0xCC, 0x92, 0xE9, 0x20,
+			 0x8A, 0x2C, 0x87, 0x36, 0x47, 0x24, 0xB0, 0xD5, 0x7D, 0xB0,
+			 0x92, 0x01, 0xA0, 0xA3, 0x55, 0x2E, 0x3F, 0xFE, 0xA7, 0x4C,
+			 0x4B, 0x3F, 0x9D, 0x4E, 0xCB, 0x78, 0x12, 0xA9, 0x42, 0xAD,
+			 0x51, 0x1F, 0x3B, 0xBD, 0x3D, 0x6A, 0xE5, 0x38, 0xB7, 0x45,
+			 0x65, 0x50, 0x30, 0x35 };
+	CK_BYTE pD[] = { 0x6D, 0x94, 0x6B, 0xEB, 0xFF, 0xDC, 0x03, 0x80, 0x7B, 0x0A,
+			 0x4F, 0x0A, 0x98, 0x6C, 0xA3, 0x2A, 0x8A, 0xE4, 0xAA, 0x18,
+			 0x44, 0xA4, 0xA5, 0x39, 0x37, 0x0A, 0x2C, 0xFC, 0x5F, 0xD1,
+			 0x44, 0x6E, 0xCE, 0x25, 0x9B, 0xE5, 0xD1, 0x51, 0xAF, 0xA8,
+			 0x30, 0xD1, 0x4D, 0x3C, 0x60, 0x33, 0xB5, 0xED, 0x4C, 0x39,
+			 0xDA, 0x68, 0x78, 0xF9, 0x6B, 0x4F, 0x47, 0x55, 0xB2, 0x02,
+			 0x00, 0x7E, 0x9C, 0x05 };
+	CK_OBJECT_CLASS pubClass = CKO_PUBLIC_KEY;
+	CK_OBJECT_CLASS privClass = CKO_PRIVATE_KEY;
+	CK_KEY_TYPE rsaType = CKK_RSA;
+	CK_BYTE id[] = { 0x01, 0x02, 0x03, 0x04 };
+
+	// Just make sure that we finalize any previous tests
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+
+	// Initialize the library and start the test.
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Open read-write session
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Login USER into the sessions so we can create a private objects
+	rv = CRYPTOKI_F_PTR( C_Login(hSession, CKU_USER, m_userPin1, m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// One nested attribute of each value kind: CK_BBOOL, CK_ULONG and byte array
+	CK_ATTRIBUTE nullBool = { CKA_TOKEN, NULL_PTR, sizeof(CK_BBOOL) };
+	CK_ATTRIBUTE nullUlong = { CKA_KEY_TYPE, NULL_PTR, sizeof(CK_ULONG) };
+	CK_ATTRIBUTE nullBytes = { CKA_ID, NULL_PTR, sizeof(id) };
+	CK_ATTRIBUTE nullTemplates[] = { nullBool, nullUlong, nullBytes };
+
+	for (size_t i = 0; i < sizeof(nullTemplates)/sizeof(nullTemplates[0]); i++)
+	{
+		// Public key with CKA_WRAP_TEMPLATE
+		CK_ATTRIBUTE pubTemplate[] = {
+			{ CKA_CLASS, &pubClass, sizeof(pubClass) },
+			{ CKA_KEY_TYPE, &rsaType, sizeof(rsaType) },
+			{ CKA_MODULUS, pN, sizeof(pN) },
+			{ CKA_PUBLIC_EXPONENT, pE, sizeof(pE) },
+			{ CKA_WRAP_TEMPLATE, &nullTemplates[i], sizeof(CK_ATTRIBUTE) }
+		};
+		rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, pubTemplate, sizeof(pubTemplate)/sizeof(CK_ATTRIBUTE), &hObject) );
+		CPPUNIT_ASSERT_EQUAL(CKR_ATTRIBUTE_VALUE_INVALID, rv);
+
+		// Private key with CKA_UNWRAP_TEMPLATE
+		CK_ATTRIBUTE privTemplate[] = {
+			{ CKA_CLASS, &privClass, sizeof(privClass) },
+			{ CKA_KEY_TYPE, &rsaType, sizeof(rsaType) },
+			{ CKA_MODULUS, pN, sizeof(pN) },
+			{ CKA_PRIVATE_EXPONENT, pD, sizeof(pD) },
+			{ CKA_UNWRAP_TEMPLATE, &nullTemplates[i], sizeof(CK_ATTRIBUTE) }
+		};
+		rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, privTemplate, sizeof(privTemplate)/sizeof(CK_ATTRIBUTE), &hObject) );
+		CPPUNIT_ASSERT_EQUAL(CKR_ATTRIBUTE_VALUE_INVALID, rv);
+	}
+
+	// A nested attribute with a real value is still accepted
+	CK_ATTRIBUTE goodNested = { CKA_ID, id, sizeof(id) };
+	CK_ATTRIBUTE goodPubTemplate[] = {
+		{ CKA_CLASS, &pubClass, sizeof(pubClass) },
+		{ CKA_KEY_TYPE, &rsaType, sizeof(rsaType) },
+		{ CKA_MODULUS, pN, sizeof(pN) },
+		{ CKA_PUBLIC_EXPONENT, pE, sizeof(pE) },
+		{ CKA_WRAP_TEMPLATE, &goodNested, sizeof(goodNested) }
+	};
+	rv = CRYPTOKI_F_PTR( C_CreateObject(hSession, goodPubTemplate, sizeof(goodPubTemplate)/sizeof(CK_ATTRIBUTE), &hObject) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+}
+
 void ObjectTests::testCreateSecretKey()
 {
 	CK_RV rv;
@@ -2434,3 +3269,258 @@ void ObjectTests::testCreateSecretKey()
 	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
 }
 
+
+/** A rejected token template must not leave a discoverable, unowned object. */
+void ObjectTests::testFailedCreateObjectCleanup()
+{
+	CRYPTOKI_F_PTR(C_Finalize(NULL));
+	CPPUNIT_ASSERT_EQUAL(CK_RV(CKR_OK), CRYPTOKI_F_PTR(C_Initialize(NULL)));
+	CK_SESSION_HANDLE session;
+	CPPUNIT_ASSERT_EQUAL(CK_RV(CKR_OK), CRYPTOKI_F_PTR(C_OpenSession(m_initializedTokenSlotID,
+		CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL, NULL, &session)));
+	CPPUNIT_ASSERT_EQUAL(CK_RV(CKR_OK), CRYPTOKI_F_PTR(C_Login(session, CKU_USER, m_userPin1, m_userPin1Length)));
+	CK_BBOOL yes = CK_TRUE, no = CK_FALSE;
+	CK_OBJECT_CLASS objectClass = CKO_DATA;
+	CK_ATTRIBUTE attributes[] = {
+		{CKA_CLASS, &objectClass, sizeof(objectClass)},
+		{CKA_TOKEN, &yes, sizeof(yes)},
+		{CKA_PRIVATE, &no, sizeof(no)},
+		{CKA_KEY_TYPE, &objectClass, sizeof(objectClass)} // Invalid for a data object.
+	};
+	auto countObjects = [&]() {
+		CK_ULONG count = 0, found;
+		CK_OBJECT_HANDLE objects[16];
+		CPPUNIT_ASSERT_EQUAL(CK_RV(CKR_OK), CRYPTOKI_F_PTR(C_FindObjectsInit(session, NULL, 0)));
+		do {
+			CPPUNIT_ASSERT_EQUAL(CK_RV(CKR_OK), CRYPTOKI_F_PTR(C_FindObjects(session, objects, 16, &found)));
+			count += found;
+		} while (found != 0);
+		CPPUNIT_ASSERT_EQUAL(CK_RV(CKR_OK), CRYPTOKI_F_PTR(C_FindObjectsFinal(session)));
+		return count;
+	};
+	CK_ULONG before = countObjects();
+	CK_OBJECT_HANDLE object = CK_INVALID_HANDLE;
+	CPPUNIT_ASSERT_EQUAL(CK_RV(CKR_ATTRIBUTE_TYPE_INVALID), CRYPTOKI_F_PTR(C_CreateObject(session, attributes, 4, &object)));
+	CPPUNIT_ASSERT_EQUAL(before, countObjects());
+	CPPUNIT_ASSERT_EQUAL(CK_RV(CKR_OK), CRYPTOKI_F_PTR(C_CloseSession(session)));
+}
+
+// Read the value of every attribute of the object that can be read
+void ObjectTests::readAttributeValues(CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject, AttributeValues& values)
+{
+	// Ask for the length of every type in the range of the plain attributes.
+	// CKA_ALLOWED_MECHANISMS is outside of it as it is an array attribute.
+	// The template attributes are left out, their value holds pointers.
+	const CK_ATTRIBUTE_TYPE endOfPlainTypes = 0x1000;
+	std::vector<CK_ATTRIBUTE> probe;
+	for (CK_ATTRIBUTE_TYPE type = 0; type < endOfPlainTypes; type++)
+	{
+		CK_ATTRIBUTE attr = { type, NULL_PTR, 0 };
+		probe.push_back(attr);
+	}
+	CK_ATTRIBUTE allowedMechanisms = { CKA_ALLOWED_MECHANISMS, NULL_PTR, 0 };
+	probe.push_back(allowedMechanisms);
+
+	// Most of the types are not an attribute of this object and some may be sensitive
+	CK_RV rv = CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hObject, &probe[0], (CK_ULONG)probe.size()) );
+	CPPUNIT_ASSERT(rv == CKR_ATTRIBUTE_TYPE_INVALID || rv == CKR_ATTRIBUTE_SENSITIVE);
+
+	values.clear();
+	for (size_t i = 0; i < probe.size(); i++)
+	{
+		if (probe[i].ulValueLen == CK_UNAVAILABLE_INFORMATION) continue;
+		values[probe[i].type].resize(probe[i].ulValueLen);
+	}
+	CPPUNIT_ASSERT(!values.empty());
+
+	std::vector<CK_ATTRIBUTE> readable;
+	for (AttributeValues::iterator it = values.begin(); it != values.end(); ++it)
+	{
+		CK_ATTRIBUTE attr = { it->first, it->second.empty() ? NULL_PTR : &it->second[0], (CK_ULONG)it->second.size() };
+		readable.push_back(attr);
+	}
+	rv = CRYPTOKI_F_PTR( C_GetAttributeValue(hSession, hObject, &readable[0], (CK_ULONG)readable.size()) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+}
+
+// Change every boolean attribute of the object that accepts the other value
+void ObjectTests::flipBooleanAttributes(CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject)
+{
+	AttributeValues values;
+	readAttributeValues(hSession, hObject, values);
+
+	for (AttributeValues::iterator it = values.begin(); it != values.end(); ++it)
+	{
+		if (it->second.size() != sizeof(CK_BBOOL) || it->second[0] > CK_TRUE) continue;
+
+		// Many attributes are read-only or can be changed in one direction only
+		CK_BBOOL flipped = (it->second[0] == CK_FALSE) ? CK_TRUE : CK_FALSE;
+		CK_ATTRIBUTE attr = { it->first, &flipped, sizeof(flipped) };
+		CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hObject, &attr, 1) );
+	}
+}
+
+// Label the object so that it can be found again and record its attributes
+void ObjectTests::recordForReload(CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject, const std::string& label, std::map<std::string, AttributeValues>& recorded)
+{
+	CK_ATTRIBUTE labelAttr = { CKA_LABEL, (CK_VOID_PTR)label.c_str(), (CK_ULONG)label.size() };
+	CK_RV rv = CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hObject, &labelAttr, 1) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// An attribute that the object store loses comes back with its default
+	// value, so make as many attributes as possible differ from the default.
+	flipBooleanAttributes(hSession, hObject);
+
+	CPPUNIT_ASSERT(recorded.find(label) == recorded.end());
+	readAttributeValues(hSession, hObject, recorded[label]);
+}
+
+// The attributes of a token object must read the same once the token has
+// been loaded again from the object store
+void ObjectTests::testAttributesAfterReload()
+{
+	CK_RV rv;
+	CK_SESSION_HANDLE hSession;
+	CK_BBOOL bTrue = CK_TRUE;
+
+	// Just make sure that we finalize any previous tests
+	CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Login(hSession,CKU_USER,m_userPin1,m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	std::map<std::string, AttributeValues> recorded;
+	CK_OBJECT_HANDLE hObject = CK_INVALID_HANDLE;
+	CK_OBJECT_HANDLE hPuk = CK_INVALID_HANDLE;
+	CK_OBJECT_HANDLE hPrk = CK_INVALID_HANDLE;
+
+	// A data object that cannot be destroyed
+	rv = createDataObjectMCD(hSession, ON_TOKEN, IS_PUBLIC, CK_TRUE, CK_TRUE, CK_FALSE, hObject);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	recordForReload(hSession, hObject, "reload data", recorded);
+
+	rv = createCertificateObjectX509(hSession, ON_TOKEN, IS_PUBLIC, hObject);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	recordForReload(hSession, hObject, "reload certificate", recorded);
+
+	CK_MECHANISM aesMechanism = { CKM_AES_KEY_GEN, NULL_PTR, 0 };
+	CK_ULONG aesLength = 32;
+	CK_ATTRIBUTE aesAttribs[] = {
+		{ CKA_TOKEN, &bTrue, sizeof(bTrue) },
+		{ CKA_PRIVATE, &bTrue, sizeof(bTrue) },
+		{ CKA_VALUE_LEN, &aesLength, sizeof(aesLength) }
+	};
+	rv = CRYPTOKI_F_PTR( C_GenerateKey(hSession, &aesMechanism, aesAttribs, sizeof(aesAttribs)/sizeof(CK_ATTRIBUTE), &hObject) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	recordForReload(hSession, hObject, "reload AES key", recorded);
+
+	rv = generateRsaKeyPair(hSession, ON_TOKEN, IS_PUBLIC, ON_TOKEN, IS_PRIVATE, hPuk, hPrk);
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	// CKA_PUBLIC_KEY_INFO is empty unless the application sets it
+	CK_BYTE publicKeyInfo[] = { 0x30, 0x03, 0x02, 0x01, 0x00 };
+	CK_ATTRIBUTE publicKeyInfoAttr = { CKA_PUBLIC_KEY_INFO, publicKeyInfo, sizeof(publicKeyInfo) };
+	rv = CRYPTOKI_F_PTR( C_SetAttributeValue(hSession, hPrk, &publicKeyInfoAttr, 1) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	recordForReload(hSession, hPuk, "reload RSA public key", recorded);
+	recordForReload(hSession, hPrk, "reload RSA private key", recorded);
+
+	// The other key pairs only need the attribute that selects their parameters
+#ifdef WITH_ECC
+	CK_BYTE oidP256[] = { 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 };
+#endif
+#ifdef WITH_ML_DSA
+	CK_ULONG mlDsaParameterSet = CKP_ML_DSA_44;
+#endif
+#ifdef WITH_SLH_DSA
+	CK_ULONG slhDsaParameterSet = CKP_SLH_DSA_SHA2_128F;
+#endif
+#ifdef WITH_ML_KEM
+	CK_ULONG mlKemParameterSet = CKP_ML_KEM_512;
+#endif
+	struct {
+		const char* name;
+		CK_MECHANISM_TYPE mechanism;
+		CK_ATTRIBUTE parameters;
+	} keyPairs[] = {
+#ifdef WITH_ECC
+		{ "EC", CKM_EC_KEY_PAIR_GEN, { CKA_EC_PARAMS, oidP256, sizeof(oidP256) } },
+#endif
+#ifdef WITH_ML_DSA
+		{ "ML-DSA", CKM_ML_DSA_KEY_PAIR_GEN, { CKA_PARAMETER_SET, &mlDsaParameterSet, sizeof(mlDsaParameterSet) } },
+#endif
+#ifdef WITH_SLH_DSA
+		{ "SLH-DSA", CKM_SLH_DSA_KEY_PAIR_GEN, { CKA_PARAMETER_SET, &slhDsaParameterSet, sizeof(slhDsaParameterSet) } },
+#endif
+#ifdef WITH_ML_KEM
+		{ "ML-KEM", CKM_ML_KEM_KEY_PAIR_GEN, { CKA_PARAMETER_SET, &mlKemParameterSet, sizeof(mlKemParameterSet) } },
+#endif
+		{ NULL, 0, { 0, NULL_PTR, 0 } }
+	};
+	for (size_t i = 0; keyPairs[i].name != NULL; i++)
+	{
+		CK_MECHANISM mechanism = { keyPairs[i].mechanism, NULL_PTR, 0 };
+		CK_ATTRIBUTE pukAttribs[] = {
+			{ CKA_TOKEN, &bTrue, sizeof(bTrue) },
+			keyPairs[i].parameters
+		};
+		CK_ATTRIBUTE prkAttribs[] = {
+			{ CKA_TOKEN, &bTrue, sizeof(bTrue) },
+			{ CKA_PRIVATE, &bTrue, sizeof(bTrue) }
+		};
+		rv = CRYPTOKI_F_PTR( C_GenerateKeyPair(hSession, &mechanism,
+						       pukAttribs, sizeof(pukAttribs)/sizeof(CK_ATTRIBUTE),
+						       prkAttribs, sizeof(prkAttribs)/sizeof(CK_ATTRIBUTE),
+						       &hPuk, &hPrk) );
+		CPPUNIT_ASSERT_EQUAL_MESSAGE(keyPairs[i].name, CKR_OK, rv);
+		recordForReload(hSession, hPuk, std::string("reload ") + keyPairs[i].name + " public key", recorded);
+		recordForReload(hSession, hPrk, std::string("reload ") + keyPairs[i].name + " private key", recorded);
+	}
+
+	// Load the token again from the object store
+	rv = CRYPTOKI_F_PTR( C_Finalize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Initialize(NULL_PTR) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_OpenSession(m_initializedTokenSlotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &hSession) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+	rv = CRYPTOKI_F_PTR( C_Login(hSession,CKU_USER,m_userPin1,m_userPin1Length) );
+	CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+
+	// Report every attribute that differs, not only the first one
+	std::ostringstream differences;
+	for (std::map<std::string, AttributeValues>::iterator object = recorded.begin(); object != recorded.end(); ++object)
+	{
+		CK_ATTRIBUTE byLabel[] = { { CKA_LABEL, (CK_VOID_PTR)object->first.c_str(), (CK_ULONG)object->first.size() } };
+		CK_OBJECT_HANDLE hObjects[2];
+		CK_ULONG ulObjectCount = 0;
+		rv = CRYPTOKI_F_PTR( C_FindObjectsInit(hSession, byLabel, 1) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+		rv = CRYPTOKI_F_PTR( C_FindObjects(hSession, &hObjects[0], 2, &ulObjectCount) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+		rv = CRYPTOKI_F_PTR( C_FindObjectsFinal(hSession) );
+		CPPUNIT_ASSERT_EQUAL(CKR_OK, rv);
+		CPPUNIT_ASSERT_EQUAL_MESSAGE(object->first, (CK_ULONG)1, ulObjectCount);
+
+		AttributeValues reloaded;
+		readAttributeValues(hSession, hObjects[0], reloaded);
+
+		for (AttributeValues::iterator before = object->second.begin(); before != object->second.end(); ++before)
+		{
+			AttributeValues::iterator after = reloaded.find(before->first);
+			if (after == reloaded.end())
+				differences << "\n" << object->first << ": attribute 0x" << std::hex << before->first << " cannot be read";
+			else if (after->second != before->second)
+				differences << "\n" << object->first << ": attribute 0x" << std::hex << before->first << " has another value";
+		}
+		for (AttributeValues::iterator after = reloaded.begin(); after != reloaded.end(); ++after)
+		{
+			if (object->second.find(after->first) == object->second.end())
+				differences << "\n" << object->first << ": attribute 0x" << std::hex << after->first << " was not readable before";
+		}
+	}
+	CPPUNIT_ASSERT_MESSAGE("Attributes differ after the reload:" + differences.str(), differences.str().empty());
+}
