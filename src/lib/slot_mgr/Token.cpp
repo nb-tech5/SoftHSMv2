@@ -32,6 +32,7 @@
 #include "ByteString.h"
 #include "SecureDataManager.h"
 #include <cstdio>
+#include <ctime>
 
 #ifndef _WIN32
 #include <sys/time.h>
@@ -43,6 +44,7 @@
 Token::Token()
 {
 	tokenMutex = MutexFactory::i()->getMutex();
+	logoutCount = 0;
 
 	token = NULL;
 	sdm = NULL;
@@ -53,6 +55,7 @@ Token::Token()
 Token::Token(ObjectStoreToken* inToken)
 {
 	tokenMutex = MutexFactory::i()->getMutex();
+	logoutCount = 0;
 
 	token = inToken;
 
@@ -248,6 +251,16 @@ void Token::logout()
 	if (sdm == NULL) return;
 
 	sdm->logout();
+	logoutCount++;
+}
+
+// Number of logouts so far
+unsigned long Token::getLogoutCount()
+{
+	// Lock access to the token
+	MutexLocker lock(tokenMutex);
+
+	return logoutCount;
 }
 
 // Change SO PIN
@@ -560,6 +573,18 @@ bool Token::decrypt(const ByteString &encrypted, ByteString &plaintext)
 	if (sdm == NULL) return false;
 
 	return sdm->decrypt(encrypted,plaintext);
+}
+
+bool Token::decryptAttribute(CK_ATTRIBUTE_TYPE type, const ByteString &encrypted, ByteString &plaintext)
+{
+	// Older versions stored the dates of private objects in clear
+	if ((type == CKA_START_DATE || type == CKA_END_DATE) && encrypted.size() == sizeof(CK_DATE))
+	{
+		plaintext = encrypted;
+		return true;
+	}
+
+	return decrypt(encrypted, plaintext);
 }
 
 bool Token::encrypt(const ByteString &plaintext, ByteString &encrypted)

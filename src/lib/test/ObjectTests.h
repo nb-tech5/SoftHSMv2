@@ -37,55 +37,87 @@
 
 #include "TestsBase.h"
 #include <cppunit/extensions/HelperMacros.h>
+#include <map>
+#include <string>
+#include <vector>
 
 class ObjectTests : public TestsBase
 {
 	CPPUNIT_TEST_SUITE(ObjectTests);
 	CPPUNIT_TEST(testCreateObject);
+	CPPUNIT_TEST(testFailedCreateObjectCleanup);
 	CPPUNIT_TEST(testCopyObject);
+	CPPUNIT_TEST(testCopyPrivateKey);
 	CPPUNIT_TEST(testDestroyObject);
+#if !defined(_WIN32) && !defined(P11_SHARED_LIBRARY)
+	CPPUNIT_TEST(testDestroyObjectFailure);
+#endif
 	CPPUNIT_TEST(testGetObjectSize);
 	CPPUNIT_TEST(testGetAttributeValue);
 	CPPUNIT_TEST(testSetAttributeValue);
 	CPPUNIT_TEST(testFindObjects);
+	CPPUNIT_TEST(testEmptyTemplate);
+	CPPUNIT_TEST(testFindSensitiveAttributes);
 	CPPUNIT_TEST(testGenerateKeys);
 	CPPUNIT_TEST(testCreateCertificates);
 	CPPUNIT_TEST(testDefaultDataAttributes);
 	CPPUNIT_TEST(testDefaultX509CertAttributes);
 	CPPUNIT_TEST(testDefaultRSAPubAttributes);
 	CPPUNIT_TEST(testDefaultRSAPrivAttributes);
+	CPPUNIT_TEST(testPrivateKeyDates);
+	CPPUNIT_TEST(testSetPrivateKeyDates);
 	CPPUNIT_TEST(testAlwaysNeverAttribute);
 	CPPUNIT_TEST(testSensitiveAttributes);
 	CPPUNIT_TEST(testGetInvalidAttribute);
 	CPPUNIT_TEST(testAllowedMechanisms);
 	CPPUNIT_TEST(testReAuthentication);
 	CPPUNIT_TEST(testTemplateAttribute);
+	CPPUNIT_TEST(testNestedTemplateNullValue);
 	CPPUNIT_TEST(testCreateSecretKey);
+	CPPUNIT_TEST(testAttributesAfterReload);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
 	void testCreateObject();
+	void testFailedCreateObjectCleanup();
 	void testCopyObject();
+	void testCopyPrivateKey();
 	void testDestroyObject();
+#if !defined(_WIN32) && !defined(P11_SHARED_LIBRARY)
+	void testDestroyObjectFailure();
+#endif
 	void testGetObjectSize();
 	void testGetAttributeValue();
 	void testSetAttributeValue();
 	void testFindObjects();
+	void testEmptyTemplate();
+	void testFindSensitiveAttributes();
 	void testGenerateKeys();
 	void testCreateCertificates();
 	void testDefaultDataAttributes();
 	void testDefaultX509CertAttributes();
 	void testDefaultRSAPubAttributes();
 	void testDefaultRSAPrivAttributes();
+	void testPrivateKeyDates();
+	void testSetPrivateKeyDates();
 	void testAlwaysNeverAttribute();
 	void testSensitiveAttributes();
 	void testGetInvalidAttribute();
 	void testReAuthentication();
 	void testAllowedMechanisms();
 	void testTemplateAttribute();
+	void testNestedTemplateNullValue();
 	void testCreateSecretKey();
+	void testAttributesAfterReload();
 
 protected:
+	// The values of the attributes of an object, by attribute type
+	typedef std::map<CK_ATTRIBUTE_TYPE, std::vector<CK_BYTE> > AttributeValues;
+
+	void readAttributeValues(CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject, AttributeValues& values);
+	void flipBooleanAttributes(CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject);
+	void recordForReload(CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject, const std::string& label, std::map<std::string, AttributeValues>& recorded);
+	bool findReturns(CK_SESSION_HANDLE hSession, CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount, CK_OBJECT_HANDLE hObject);
 	void checkCommonObjectAttributes
 	(	CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject,
 		CK_OBJECT_CLASS objectClass

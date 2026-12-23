@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <utility>
 #include <vector>
+#include <memory>
 #include <cppunit/extensions/HelperMacros.h>
 #include "MLDSATests.h"
 #include "CryptoFactory.h"
@@ -124,6 +125,72 @@ void MLDSATests::testSerialisation()
 		mldsa->recycleKeyPair(kp);
 		mldsa->recycleKeyPair(dKP);
 	}
+}
+
+static ByteString filledBytes(size_t len, unsigned char fill)
+{
+	ByteString b;
+	b.resize(len);
+	for (size_t i = 0; i < len; i++)
+	{
+		b[i] = fill;
+	}
+	return b;
+}
+
+void MLDSATests::testDeserialisationLengths()
+{
+	const size_t valueLengths[] = { MLDSAParameters::ML_DSA_44_PRIV_LENGTH, MLDSAParameters::ML_DSA_65_PRIV_LENGTH, MLDSAParameters::ML_DSA_87_PRIV_LENGTH };
+	const size_t seedLen = MLDSAParameters::ML_DSA_SEED_LENGTH;
+	const size_t seedLengths[] = { 0, 1, seedLen - 1, seedLen, seedLen + 1 };
+
+	for (size_t valueLen : valueLengths)
+	{
+		for (size_t len : seedLengths)
+		{
+			ByteString serialised = filledBytes(len, 0x5a).serialise() + filledBytes(valueLen, 0xa5).serialise();
+			MLDSAPrivateKey* priv = (MLDSAPrivateKey*) mldsa->newPrivateKey();
+			CPPUNIT_ASSERT(priv != NULL);
+			CPPUNIT_ASSERT(priv->deserialise(serialised) == (len == seedLen));
+			mldsa->recyclePrivateKey(priv);
+		}
+	}
+
+	// A valid seed with an unsupported value length is rejected
+	ByteString goodSeed = filledBytes(seedLen, 0x5a);
+	std::vector<size_t> badValueLengths = { 0, 1 };
+	for (size_t valueLen : valueLengths)
+	{
+		badValueLengths.push_back(valueLen - 1);
+		badValueLengths.push_back(valueLen + 1);
+	}
+	for (size_t len : badValueLengths)
+	{
+		ByteString serialised = goodSeed.serialise() + filledBytes(len, 0xa5).serialise();
+		MLDSAPrivateKey* badValueKey = (MLDSAPrivateKey*) mldsa->newPrivateKey();
+		CPPUNIT_ASSERT(!badValueKey->deserialise(serialised));
+		mldsa->recyclePrivateKey(badValueKey);
+	}
+
+	// One-byte components are rejected
+	ByteString tiny = filledBytes(1, 0x01).serialise() + filledBytes(1, 0x02).serialise();
+	MLDSAPrivateKey* priv = (MLDSAPrivateKey*) mldsa->newPrivateKey();
+	CPPUNIT_ASSERT(!priv->deserialise(tiny));
+
+	// A failed deserialisation leaves a previously valid key unchanged
+	ByteString seed = filledBytes(seedLen, 0x11);
+	ByteString value = filledBytes(valueLengths[0], 0x22);
+	ByteString valid = seed.serialise() + value.serialise();
+	CPPUNIT_ASSERT(priv->deserialise(valid));
+	ByteString invalid = filledBytes(seedLen - 1, 0x33).serialise() + filledBytes(valueLengths[1], 0x44).serialise();
+	CPPUNIT_ASSERT(!priv->deserialise(invalid));
+	CPPUNIT_ASSERT(priv->getSeed() == seed);
+	CPPUNIT_ASSERT(priv->getValue() == value);
+	ByteString badValue = goodSeed.serialise() + filledBytes(valueLengths[1] + 1, 0x55).serialise();
+	CPPUNIT_ASSERT(!priv->deserialise(badValue));
+	CPPUNIT_ASSERT(priv->getSeed() == seed);
+	CPPUNIT_ASSERT(priv->getValue() == value);
+	mldsa->recyclePrivateKey(priv);
 }
 
 void MLDSATests::testPKCS8()
@@ -978,4 +1045,57 @@ void MLDSATests::testSigningVerifyingDeterministicWithContextTooLong()
 	mldsa->recycleParameters(p);
 }
 
+
+namespace {
+class CountedMLDSAParameters : public MLDSAMechanismParam
+{
+public:
+	CountedMLDSAParameters(int& count) : count(count) { ++count; }
+	~CountedMLDSAParameters() { --count; }
+	CountedMLDSAParameters* clone() const
+	{
+		CountedMLDSAParameters* result = new CountedMLDSAParameters(count);
+		result->hedgeType = hedgeType;
+		result->additionalContext = additionalContext;
+		return result;
+	}
+private:
+	int& count;
+};
+}
+
+/** Check that verification parameters are freed exactly once on completion and early destruction. */
+void MLDSATests::testMechanismParametersLifetime()
+{
+	MLDSAParameters parameters;
+	parameters.setParameterSet(CKP_ML_DSA_44);
+	AsymmetricKeyPair* generatedPair = NULL;
+	bool generated = mldsa->generateKeyPair(&generatedPair, &parameters);
+	auto recycle = [this](AsymmetricKeyPair* key) { mldsa->recycleKeyPair(key); };
+	std::unique_ptr<AsymmetricKeyPair, decltype(recycle)> pair(generatedPair, recycle);
+	CPPUNIT_ASSERT(generated);
+	int liveParameters = 0;
+	{
+		CountedMLDSAParameters context(liveParameters);
+		context.additionalContext = ByteString("010203");
+		ByteString message("aabbcc"), signature;
+		CPPUNIT_ASSERT(mldsa->sign(pair->getPrivateKey(), message, signature, AsymMech::MLDSA, &context));
+		for (bool finish : {false, true})
+		{
+			{
+				std::unique_ptr<AsymmetricAlgorithm> algorithm(CryptoFactory::i()->getAsymmetricAlgorithm(AsymAlgo::MLDSA));
+				CPPUNIT_ASSERT(algorithm->verifyInit(pair->getPublicKey(), AsymMech::MLDSA, &context));
+				CPPUNIT_ASSERT_EQUAL(2, liveParameters);
+				if (finish)
+				{
+					CPPUNIT_ASSERT(algorithm->verifyUpdate(message));
+					CPPUNIT_ASSERT(algorithm->verifyFinal(signature));
+					CPPUNIT_ASSERT_EQUAL(1, liveParameters);
+				}
+			}
+			CPPUNIT_ASSERT_EQUAL(1, liveParameters);
+		}
+	}
+	CPPUNIT_ASSERT_EQUAL(0, liveParameters);
+}
 #endif

@@ -15,6 +15,7 @@ check_PROGRAMS =		cryptotest
 
 cryptotest_SOURCES =		cryptotest.cpp \
 				AESTests.cpp \
+				ChaChaTests.cpp \
 				DESTests.cpp \
 				DHTests.cpp \
 				DSATests.cpp \
@@ -26,6 +27,7 @@ cryptotest_SOURCES =		cryptotest.cpp \
 				MacTests.cpp \
 				MLDSATests.cpp \
 				MLKEMTests.cpp \
+				SLHDSATests.cpp \
 				RNGTests.cpp \
 				RSATests.cpp \
 				chisq.c \

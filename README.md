@@ -36,11 +36,8 @@ because of the PKCS#11 interface.
 SoftHSM depends on a cryptographic library, Botan or OpenSSL.
 Minimum required versions:
 
-- Botan 2.0.0
+- Botan 2.11.0
 - OpenSSL 1.0.0
-
-If you are using Botan, use at least version 2.6.0. This will improve
-the performance when doing public key operations.
 
 The GNU Autotools (Autoconf, Automake, Libtool) are also required for building
 the software. It is also recommended to install pkg-config so that the
@@ -83,6 +80,7 @@ Options:
 	--enable-gost		Enable support for GOST (default detect)
 	--enable-eddsa		Enable support for EDDSA (default detect)
 	--enable-mldsa		Enable support for ML-DSA (default detect)
+	--enable-slhdsa		Enable support for SLH-DSA (default detect)
 	--enable-mlkem		Enable support for ML-KEM (default detect)
 	--enable-sha3		Enable support for SHA3 (default detect)
 	--disable-visibility	Disable hidden visibilty link mode [enabled]
@@ -93,6 +91,9 @@ Options:
 				a SoftHSM v1 token database. Requires SQLite3
 	--with-objectstore-backend-db
 				Build with database object store (SQLite3)
+	--with-test-objectstore-backend=BACKEND
+				Object store backend that the tests run with,
+				file or db (default file)
 	--with-sqlite3=PATH	Specify prefix of path of SQLite3
 	--disable-p11-kit	Disable p11-kit integration (default enabled)
 	--with-p11-kit=PATH	Specify install path of the p11-kit module, will

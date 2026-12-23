@@ -1947,6 +1947,51 @@ bool P11GOSTSecretKeyObj::init(OSObject *inobject)
 }
 
 // Constructor
+P11ChaCha20SecretKeyObj::P11ChaCha20SecretKeyObj()
+{
+	initialized = false;
+}
+
+// Add attributes
+bool P11ChaCha20SecretKeyObj::init(OSObject *inobject)
+{
+	if (initialized) return true;
+	if (inobject == NULL) return false;
+
+	if (!inobject->attributeExists(CKA_KEY_TYPE) || inobject->getUnsignedLongValue(CKA_KEY_TYPE, CKK_VENDOR_DEFINED) != CKK_CHACHA20) {
+		OSAttribute setKeyType((unsigned long)CKK_CHACHA20);
+		inobject->setAttribute(CKA_KEY_TYPE, setKeyType);
+	}
+
+	// Create parent
+	if (!P11SecretKeyObj::init(inobject)) return false;
+
+	// Create attributes
+	P11Attribute* attrValue = new P11AttrValue(osobject,P11Attribute::ck1|P11Attribute::ck4|P11Attribute::ck6|P11Attribute::ck7);
+	P11Attribute* attrValueLen = new P11AttrValueLen(osobject,P11Attribute::ck6);
+
+	// Initialize the attributes
+	if
+	(
+		!attrValue->init() ||
+		!attrValueLen->init()
+	)
+	{
+		ERROR_MSG("Could not initialize the attribute");
+		delete attrValue;
+		delete attrValueLen;
+		return false;
+	}
+
+	// Add them to the map
+	attributes[attrValue->getType()] = attrValue;
+	attributes[attrValueLen->getType()] = attrValueLen;
+
+	initialized = true;
+	return true;
+}
+
+// Constructor
 P11DomainObj::P11DomainObj()
 {
 	initialized = false;
@@ -2088,6 +2133,88 @@ bool P11DHDomainObj::init(OSObject *inobject)
 	attributes[attrPrime->getType()] = attrPrime;
 	attributes[attrBase->getType()] = attrBase;
 	attributes[attrPrimeBits->getType()] = attrPrimeBits;
+
+	initialized = true;
+	return true;
+}
+
+// Constructor
+P11SLHDSAPublicKeyObj::P11SLHDSAPublicKeyObj()
+{
+	initialized = false;
+}
+
+// Add attributes
+/** Initialize the SLH-DSA public-key attributes and bind them to the backing object. */
+bool P11SLHDSAPublicKeyObj::init(OSObject *inobject)
+{
+	if (initialized) return true;
+	if (inobject == NULL) return false;
+
+	if (!inobject->attributeExists(CKA_KEY_TYPE) || inobject->getUnsignedLongValue(CKA_KEY_TYPE, CKK_VENDOR_DEFINED) != CKK_SLH_DSA) {
+		OSAttribute setKeyType((unsigned long)CKK_SLH_DSA);
+		inobject->setAttribute(CKA_KEY_TYPE, setKeyType);
+	}
+
+	// Create parent
+	if (!P11PublicKeyObj::init(inobject)) return false;
+
+	// Create attributes
+	P11Attribute* attrParameterSet = new P11AttrParameterSet(osobject, P11Attribute::ck3);
+	P11Attribute* attrValue = new P11AttrValue(osobject, P11Attribute::ck1 | P11Attribute::ck4);
+
+	// Initialize the attributes
+	if (!attrParameterSet->init() || !attrValue->init()) {
+		ERROR_MSG("Could not initialize the attribute");
+		delete attrParameterSet;
+		delete attrValue;
+		return false;
+	}
+
+	// Add them to the map
+	attributes[attrParameterSet->getType()] = attrParameterSet;
+	attributes[attrValue->getType()] = attrValue;
+
+	initialized = true;
+	return true;
+}
+
+// Constructor
+P11SLHDSAPrivateKeyObj::P11SLHDSAPrivateKeyObj()
+{
+	initialized = false;
+}
+
+// Add attributes
+/** Initialize the SLH-DSA private-key attributes and bind them to the backing object. */
+bool P11SLHDSAPrivateKeyObj::init(OSObject *inobject)
+{
+	if (initialized) return true;
+	if (inobject == NULL) return false;
+
+	if (!inobject->attributeExists(CKA_KEY_TYPE) || inobject->getUnsignedLongValue(CKA_KEY_TYPE, CKK_VENDOR_DEFINED) != CKK_SLH_DSA) {
+		OSAttribute setKeyType((unsigned long)CKK_SLH_DSA);
+		inobject->setAttribute(CKA_KEY_TYPE, setKeyType);
+	}
+
+	// Create parent
+	if (!P11PrivateKeyObj::init(inobject)) return false;
+
+	// Create attributes
+	P11Attribute* attrParameterSet = new P11AttrParameterSet(osobject, P11Attribute::ck4 | P11Attribute::ck6);
+	P11Attribute* attrValue = new P11AttrValue(osobject, P11Attribute::ck1 | P11Attribute::ck4 | P11Attribute::ck6 | P11Attribute::ck7);
+
+	// Initialize the attributes
+	if (!attrParameterSet->init() || !attrValue->init()) {
+		ERROR_MSG("Could not initialize the attribute");
+		delete attrParameterSet;
+		delete attrValue;
+		return false;
+	}
+
+	// Add them to the map
+	attributes[attrParameterSet->getType()] = attrParameterSet;
+	attributes[attrValue->getType()] = attrValue;
 
 	initialized = true;
 	return true;
